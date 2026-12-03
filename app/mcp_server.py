@@ -43,7 +43,10 @@ server = MCPServer(
         'video_upload_links. reorder_pictures changes the picture order of published items (size chart last, '
         'a new cover, an explicit order, or append a picture already in the account), also preview first and '
         'apply: true only after the seller agrees. set_manufacturing_time sets the days before shipping '
-        '(0 removes them), same preview and apply. listing_stats reads visits and sales per item and per family.'
+        '(0 removes them), same preview and apply. listing_stats reads visits and sales per item and per family. '
+        'listing_quality says what Mercado Libre still misses on each listing to rank better (all active '
+        'items when no item_ids). join_promotion puts items in a promotion they are candidates for, at a '
+        'discount; preview first and apply: true only after the seller agrees.'
     ),
 )
 
@@ -633,6 +636,80 @@ def listing_stats(item_ids: List[str], days: int = 30) -> Stats:
     created, not only in the window. Read only; nothing changes. Uses the token in ML_ACCESS_TOKEN.
     """
     return _answer(lambda: listings.stats(_seller(), listings.clean_ids(item_ids), days))
+
+
+class QualityRule(TypedDict):
+    rule: str
+    mode: Optional[str]
+    title: Optional[str]
+    text: Optional[str]
+    items: int
+    item_ids: List[str]
+    families: List[Dict[str, Any]]
+
+
+class ItemQuality(TypedDict):
+    id: str
+    family_name: str
+    score: Optional[float]
+    level: Optional[str]
+    missing: List[str]
+    ignored: List[str]
+
+
+class Quality(TypedDict):
+    total: int
+    levels: Dict[str, int]
+    score: Optional[Dict[str, float]]
+    rules: List[QualityRule]
+    ignored: Dict[str, int]
+    items: List[ItemQuality]
+    failed: List[ItemFailure]
+
+
+@server.tool(
+    title='Listing quality (what is missing to rank)',
+    annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True),
+)
+def listing_quality(item_ids: Optional[List[str]] = None, ignore_rules: Optional[List[str]] = None) -> Quality:
+    """What Mercado Libre says each listing still lacks to rank better: video, pictures, free shipping...
+
+    Reads the score, level and pending rules of ``item_ids``, or of every active item of the seller
+    when none are given (two calls per item; thousands of items take a few minutes). ``rules``
+    groups the pending rules, most items first, with the families they hit. Rules in
+    ``ignore_rules`` (e.g. "UP_BEST_STOCK_AVAILABILITY_TIME" for a manufacturing time kept on
+    purpose) are only counted in ``ignored``. Read only; nothing changes. Uses the token in
+    ML_ACCESS_TOKEN.
+    """
+    def run() -> Dict[str, Any]:
+        seller = _seller()
+        ids = listings.clean_ids(item_ids) if item_ids else listings.active_items(seller)
+        return listings.quality(seller, ids, ignore_rules)
+    return _answer(run)
+
+
+@server.tool(
+    title='Join a promotion',
+    annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True,
+                                open_world_hint=True),
+)
+def join_promotion(item_ids: List[str], promotion_id: str, discount_percent: float,
+                   apply: bool = False) -> Changes:
+    """Put items in a promotion they are candidates for (DEAL or SELLER_CAMPAIGN), at a discount.
+
+    The promotion price is ``discount_percent`` (1 to 80) below the item price (its original price
+    when it has one); the item price itself stays. Items already in the promotion go to
+    ``already``; items that are not candidates, already in another running promotion (e.g. their
+    own discount, which joining could replace), or whose price falls outside what the promotion
+    allows, go to ``failed``. Without ``apply`` nothing changes: ``would_change`` shows ``price``
+    and ``deal_price`` per item. Repeat with ``apply: true`` only after the seller agrees; each item
+    is read back (``read_back: "pending"`` when Mercado Libre has not shown it yet). Uses the token
+    in ML_ACCESS_TOKEN.
+    """
+    def run() -> Dict[str, Any]:
+        discount = listings.discount_percent(discount_percent)
+        return listings.join_promotion(_seller(), listings.clean_ids(item_ids), promotion_id, discount, apply)
+    return _answer(run)
 
 
 COLUMNS = """Camisetas e Regatas: one row per color and size. Keys are column letters.
