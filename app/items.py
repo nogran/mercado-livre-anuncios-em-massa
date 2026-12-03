@@ -11,13 +11,16 @@ the items a workbook created, by family title, and fix what the seller asks:
 - ``manufacturing_time``: set the manufacturing time in days (0 removes it), read back to confirm.
 - ``video_links``: one video upload link per family.
 - ``stats``: visits and sales per item and per family (read only).
+- ``quality``: what Mercado Libre says each listing still lacks to rank better (read only).
+- ``join_promotion``: put items in a promotion they are candidates for, at a discount, read back.
 
-Every change runs as a preview unless ``apply`` is true, never touches price,
-stock or title, and repeating it is safe: an item already right is skipped.
+Every change runs as a preview unless ``apply`` is true, never touches price
+(``join_promotion`` sets only the promotion price, not the item price), stock or title, and repeating it is safe: an item already right is skipped.
 Calls go one item at a time (Mercado Libre turned off ``/items?ids=``), in a
 few threads with a reused connection.
 """
 import threading
+import time
 from datetime import date, datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, Iterable, List, Optional
@@ -452,6 +455,159 @@ def stats(ml: MercadoLibre, item_ids: List[str], days: int = 30) -> Dict[str, An
         'families': sorted(families.values(), key=lambda f: (-f['visits'], f['family_name'])),
         'failed': [r for r in read_back if 'error' in r],
     }
+
+
+def active_items(ml: MercadoLibre) -> List[str]:
+    """Every active item of the seller, through ``scan`` (past the 1,000 that ``offset`` allows)."""
+    seller = ml.call('GET', '/users/me').get('id')
+    url = f'/users/{seller}/items/search?status=active&search_type=scan&limit=100'
+    found: List[str] = []
+    page = ml.call('GET', url)
+    while page.get('results'):
+        found.extend(i for i in page['results'] if i not in found)
+        page = ml.call('GET', f"{url}&scroll_id={quote(str(page.get('scroll_id', '')))}")
+    return found
+
+
+def _rule_text(text: Any) -> Optional[str]:
+    return text if isinstance(text, str) and text.strip() else None
+
+
+def quality(ml: MercadoLibre, item_ids: List[str], ignore_rules: Optional[List[str]] = None) -> Dict[str, Any]:
+    """Score, level and the rules each item still misses, from ``/item/{id}/performance``.
+
+    Rules come grouped by rule key, most items first, with the families they hit. Rules in
+    ``ignore_rules`` (e.g. a manufacturing time the seller keeps on purpose) are only counted.
+    Two calls per item (performance and family name). Read only.
+    """
+    ignore = {str(r).strip().upper() for r in ignore_rules or [] if str(r).strip()}
+
+    def read(item_id: str) -> Dict[str, Any]:
+        perf = ml.call('GET', f'/item/{quote(item_id)}/performance')
+        missing, ignored = [], []
+        for bucket in perf.get('buckets') or []:
+            for variable in bucket.get('variables') or []:
+                for rule in variable.get('rules') or []:
+                    if not isinstance(rule, dict) or rule.get('status') == 'COMPLETED' or not rule.get('key'):
+                        continue
+                    entry = {'rule': rule['key'], 'mode': rule.get('mode'),
+                             'title': _rule_text(variable.get('title')),
+                             'text': _rule_text((rule.get('wordings') or {}).get('title'))}
+                    (ignored if rule['key'].upper() in ignore else missing).append(entry)
+        family = ml.item(item_id, 'id,family_name,title')
+        return {'id': item_id, 'family_name': family.get('family_name') or family.get('title') or item_id,
+                'score': perf.get('score'), 'level': perf.get('level'),
+                'missing': missing, 'ignored': [e['rule'] for e in ignored]}
+
+    read_back = ml.each(read, item_ids)
+    rows = [r for r in read_back if 'error' not in r]
+    rules: Dict[str, Dict[str, Any]] = {}
+    ignored: Dict[str, int] = {}
+    levels: Dict[str, int] = {}
+    for row in rows:
+        levels[str(row['level'])] = levels.get(str(row['level']), 0) + 1
+        for key in row['ignored']:
+            ignored[key] = ignored.get(key, 0) + 1
+        for entry in row['missing']:
+            rule = rules.setdefault(entry['rule'], {**entry, 'items': 0, 'item_ids': [], 'families': {}})
+            rule['items'] += 1
+            rule['item_ids'].append(row['id'])
+            rule['families'][row['family_name']] = rule['families'].get(row['family_name'], 0) + 1
+        row['missing'] = [e['rule'] for e in row['missing']]
+    for rule in rules.values():
+        rule['families'] = [{'family_name': n, 'items': c} for n, c in
+                            sorted(rule['families'].items(), key=lambda kv: (-kv[1], kv[0]))]
+    scores = sorted(r['score'] for r in rows if isinstance(r['score'], (int, float)))
+    return {
+        'total': len(item_ids),
+        'levels': levels,
+        'score': {'min': scores[0], 'median': scores[len(scores) // 2], 'max': scores[-1]} if scores else None,
+        'rules': sorted(rules.values(), key=lambda r: (-r['items'], r['rule'])),
+        'ignored': ignored,
+        'items': rows,
+        'failed': [r for r in read_back if 'error' in r],
+    }
+
+
+PROMOTION_TYPES = ('DEAL', 'SELLER_CAMPAIGN')
+JOINED = ('started', 'pending')
+READ_BACK_TRIES = 3
+READ_BACK_WAIT = 2.0
+
+
+def discount_percent(value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 1 <= value <= 80:
+        raise MarketplaceError('discount_percent must be a number from 1 to 80.', 'DISCOUNT_INVALID')
+    return float(value)
+
+
+def join_promotion(ml: MercadoLibre, item_ids: List[str], promotion_id: str, discount: float,
+                   apply: bool) -> Dict[str, Any]:
+    """Join items to ``promotion_id`` with the promotion price ``discount`` percent below the item price.
+
+    Only promotions the item is a candidate for, of the types in ``PROMOTION_TYPES``. An item already
+    in another running promotion (e.g. its own discount) is refused, so that one is never replaced
+    by accident. The item price itself is not changed. With ``apply`` the promotion is read back (Mercado Libre can take
+    a few seconds to show it); one still showing as candidate goes to ``changed`` with
+    ``read_back: "pending"``.
+    """
+    promotion_id = (promotion_id or '').strip()
+    if not promotion_id:
+        raise MarketplaceError('Pass the promotion id (e.g. "P-MLB12345678").', 'PROMOTION_MISSING')
+    discount = discount_percent(discount)
+    path_of = lambda item_id: f'/seller-promotions/items/{quote(item_id)}?app_version=v2'  # noqa: E731
+
+    def promotions(item_id: str) -> List[Dict[str, Any]]:
+        for attempt in range(2):  # this endpoint sometimes answers a passing 409
+            try:
+                found = ml.call('GET', path_of(item_id))
+                break
+            except ItemError as error:
+                if attempt or not str(error).startswith('HTTP 409'):
+                    raise
+        return [p for p in found if isinstance(p, dict)] if isinstance(found, list) else []
+
+    def entry(item_id: str) -> Optional[Dict[str, Any]]:
+        return next((p for p in promotions(item_id) if p.get('id') == promotion_id), None)
+
+    def one(item_id: str) -> Dict[str, Any]:
+        found = promotions(item_id)
+        promo = next((p for p in found if p.get('id') == promotion_id), None)
+        if not promo:
+            raise ItemError(f'The item is not a candidate for {promotion_id}.')
+        status = str(promo.get('status') or '')
+        if status in JOINED:
+            return {'id': item_id, 'state': 'already'}
+        if status != 'candidate':
+            raise ItemError(f'The item is "{status}" in {promotion_id}; only candidates can join.')
+        other = next((p for p in found if p is not promo and p.get('status') in JOINED), None)
+        if other:
+            raise ItemError(f"The item is already in another promotion ({other.get('type')} at "
+                            f"{other.get('price')}); joining could replace it. Left untouched.")
+        kind = str(promo.get('type') or '')
+        if kind not in PROMOTION_TYPES:
+            raise ItemError(f'Promotion type {kind} is not supported here (only {", ".join(PROMOTION_TYPES)}).')
+        item = ml.item(item_id, 'id,price,original_price')
+        base = item.get('original_price') or item.get('price')
+        if not isinstance(base, (int, float)) or base <= 0:
+            raise ItemError('The item has no price to discount from.')
+        deal = round(base * (1 - discount / 100), 2)
+        low, high = promo.get('min_discounted_price'), promo.get('max_discounted_price')
+        if isinstance(low, (int, float)) and low > 0 and deal < low or \
+                isinstance(high, (int, float)) and high > 0 and deal > high:
+            raise ItemError(f'{deal} is outside the price this promotion allows ({low} to {high}).')
+        change = {'id': item_id, 'promotion': promotion_id, 'type': kind, 'price': base, 'deal_price': deal}
+        if not apply:
+            return {**change, 'state': 'would_change'}
+        ml.call('POST', path_of(item_id), {'promotion_id': promotion_id, 'promotion_type': kind, 'deal_price': deal})
+        for attempt in range(READ_BACK_TRIES):
+            promo = entry(item_id) or {}
+            if promo.get('status') in JOINED:
+                return {**change, 'state': 'changed', 'read_back': 'confirmed'}
+            if attempt + 1 < READ_BACK_TRIES:
+                time.sleep(READ_BACK_WAIT)
+        return {**change, 'state': 'changed', 'read_back': 'pending'}
+    return _finish(ml.each(lambda i: _state(one, i), item_ids), apply)
 
 
 def _state(work: Callable[[str], Dict[str, Any]], item_id: str) -> Dict[str, Any]:

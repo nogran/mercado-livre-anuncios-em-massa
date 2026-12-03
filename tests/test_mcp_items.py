@@ -52,6 +52,8 @@ class FakeSeller:
         self.status = {}
         self.ignore_pictures = set()
         self.ignore_terms = set()
+        self.slow_promotions = set()
+        self.passing_conflicts = set()
 
     def __call__(self, method, url, headers=None, json=None, timeout=None):
         assert headers['Authorization'] == f'Bearer {TOKEN}'
@@ -59,16 +61,32 @@ class FakeSeller:
         query = parse_qs(parts.query)
         self.calls.append((method, parts.path, json))
         status = self.status.get(parts.path, 200)
+        if parts.path in self.passing_conflicts:  # answers 409 once, then works
+            self.passing_conflicts.discard(parts.path)
+            self.status.pop(parts.path)
         if status != 200:
             return Response(status, {'message': 'not found'})
         if parts.path == '/users/me':
             return Response(200, {'id': 99})
         if parts.path == '/users/99/items/search':
-            term = query['q'][0].casefold()
-            hits = sorted(i for i, it in self.items.items() if term in it['family_name'].casefold())
+            term = query.get('q', [''])[0].casefold()
+            wanted = query.get('status', [None])[0]
+            hits = sorted(i for i, it in self.items.items() if term in it['family_name'].casefold()
+                          and (wanted is None or it['status'] == wanted))
             start = int(query.get('scroll_id', ['0'])[0] or 0)
             return Response(200, {'results': hits[start:start + 2], 'scroll_id': str(start + 2)})
+        if parts.path.startswith('/seller-promotions/items/'):
+            target = self.items[parts.path.split('/')[3]]
+            promos = target.setdefault('promotions', [])
+            if method == 'POST':
+                promo = next(p for p in promos if p['id'] == json['promotion_id'])
+                if target['id'] not in self.slow_promotions:
+                    promo.update(status='started', price=json['deal_price'])
+                return Response(201, {'price': json['deal_price'], 'original_price': target.get('price')})
+            return Response(200, copy.deepcopy(promos))
         target = self.items[parts.path.split('/')[2]]
+        if parts.path.startswith('/item/'):
+            return Response(200, copy.deepcopy(target['performance']))
         if parts.path.endswith('/visits/time_window'):
             days = int(query['last'][0])
             today = datetime.now(timezone.utc).date()
@@ -401,3 +419,100 @@ async def test_reorder_refusals(seller, arguments, code):
     result = await call('reorder_pictures', {**arguments, 'apply': True})
     assert result.is_error and result.structured_content['code'] == code, result.content
     assert puts(seller) == []
+
+
+def performance(score, *pending):
+    """A performance answer with one COMPLETED rule and the ``pending`` rule keys."""
+    rules = [{'key': 'UP_HAS_GTIN', 'status': 'COMPLETED', 'mode': 'OPPORTUNITY', 'wordings': {'title': 'ok'}}]
+    rules += [{'key': key, 'status': 'PENDING', 'mode': 'OPPORTUNITY', 'wordings': {'title': f'Fix {key}'}}
+              for key in pending]
+    return {'score': score, 'level': 'good',
+            'buckets': [{'key': 'USER_PRODUCT', 'variables': [{'key': 'V', 'title': 'Variable', 'rules': rules}]}]}
+
+
+async def test_quality_of_all_active_items_grouped_by_rule(seller):
+    seller.items['MLB1']['performance'] = performance(84, 'UP_HAS_SHORTS', 'UP_BEST_STOCK_AVAILABILITY_TIME')
+    seller.items['MLB2']['performance'] = performance(90, 'UP_HAS_SHORTS')
+    seller.items['MLB3']['performance'] = performance(70, 'UP_HAS_SHORTS', 'UP_PICTURES_QUANTITY_MIN')
+    seller.items['MLB4']['status'] = 'paused'
+    result = await call('listing_quality', {'ignore_rules': ['up_best_stock_availability_time']})
+    assert not result.is_error, result.content
+    body = result.structured_content
+    assert body['total'] == 3 and body['levels'] == {'good': 3}
+    assert body['score'] == {'min': 70, 'median': 84, 'max': 90}
+    assert [(r['rule'], r['items']) for r in body['rules']] == [('UP_HAS_SHORTS', 3), ('UP_PICTURES_QUANTITY_MIN', 1)]
+    assert body['rules'][0]['families'] == [{'family_name': 'Camiseta Infantil Dino Xp Preta', 'items': 2},
+                                            {'family_name': 'Camiseta Infantil Gato Branca', 'items': 1}]
+    assert body['rules'][1]['text'] == 'Fix UP_PICTURES_QUANTITY_MIN' and body['rules'][1]['item_ids'] == ['MLB3']
+    assert body['ignored'] == {'UP_BEST_STOCK_AVAILABILITY_TIME': 1}
+    first = next(i for i in body['items'] if i['id'] == 'MLB1')
+    assert first['missing'] == ['UP_HAS_SHORTS'] and first['ignored'] == ['UP_BEST_STOCK_AVAILABILITY_TIME']
+    assert puts(seller) == []
+
+
+async def test_quality_of_given_items_keeps_going_past_a_failure(seller):
+    seller.items['MLB1']['performance'] = performance(100)
+    seller.status['/item/MLB3/performance'] = 404
+    body = (await call('listing_quality', {'item_ids': ['MLB1', 'MLB3']})).structured_content
+    assert body['rules'] == [] and [i['id'] for i in body['items']] == ['MLB1']
+    assert body['failed'][0]['id'] == 'MLB3' and 'HTTP 404' in body['failed'][0]['error']
+
+
+def candidate(promo_id='P-MLB1', kind='DEAL', status='candidate', **extra):
+    return {'id': promo_id, 'type': kind, 'status': status, 'price': 0, **extra}
+
+
+def posts(fake):
+    return [c for c in fake.calls if c[0] == 'POST']
+
+
+async def test_join_promotion_previews_then_applies(seller, monkeypatch):
+    monkeypatch.setattr('app.items.READ_BACK_WAIT', 0)
+    seller.items['MLB1'].update(price=64.1, promotions=[candidate(), candidate(None, 'PRICE_DISCOUNT')])
+    seller.items['MLB2'].update(price=50, promotions=[candidate(status='started', price=47.5)])
+    seller.items['MLB3'].update(price=60, original_price=70, promotions=[candidate()])
+    arguments = {'item_ids': ['MLB1', 'MLB2', 'MLB3'], 'promotion_id': 'P-MLB1', 'discount_percent': 5}
+    body = (await call('join_promotion', arguments)).structured_content
+    assert body['applied'] is False and body['already'] == ['MLB2']
+    assert [(c['id'], c['price'], c['deal_price']) for c in body['would_change']] == [
+        ('MLB1', 64.1, 60.89), ('MLB3', 70, 66.5)]
+    assert posts(seller) == [] and puts(seller) == []
+
+    body = (await call('join_promotion', {**arguments, 'apply': True})).structured_content
+    assert [(c['id'], c['read_back']) for c in body['changed']] == [('MLB1', 'confirmed'), ('MLB3', 'confirmed')]
+    assert posts(seller)[0][2] == {'promotion_id': 'P-MLB1', 'promotion_type': 'DEAL', 'deal_price': 60.89}
+    assert puts(seller) == []  # the item price is never touched
+
+    again = (await call('join_promotion', {**arguments, 'apply': True})).structured_content
+    assert again['counts']['already'] == 3 and len(posts(seller)) == 2
+
+
+async def test_join_promotion_read_back_pending_and_refusals_per_item(seller, monkeypatch):
+    monkeypatch.setattr('app.items.READ_BACK_WAIT', 0)
+    seller.slow_promotions.add('MLB1')
+    seller.items['MLB1'].update(price=100, promotions=[candidate()])
+    seller.items['MLB2'].update(price=100, promotions=[])
+    seller.items['MLB3'].update(price=100, promotions=[candidate(kind='SMART')])
+    seller.items['MLB4'].update(price=100, promotions=[candidate(min_discounted_price=95)])
+    seller.items['MLB5'] = {**copy.deepcopy(seller.items['MLB4']), 'id': 'MLB5', 'promotions': [
+        candidate(None, 'PRICE_DISCOUNT', 'started', price=85), candidate()]}
+    seller.status['/seller-promotions/items/MLB5'] = 409
+    seller.passing_conflicts.add('/seller-promotions/items/MLB5')
+    body = (await call('join_promotion', {'item_ids': ['MLB1', 'MLB2', 'MLB3', 'MLB4', 'MLB5'], 'promotion_id': 'P-MLB1',
+                                          'discount_percent': 10, 'apply': True})).structured_content
+    assert [(c['id'], c['read_back']) for c in body['changed']] == [('MLB1', 'pending')]
+    errors = {f['id']: f['error'] for f in body['failed']}
+    assert 'not a candidate' in errors['MLB2'] and 'SMART' in errors['MLB3'] and 'outside' in errors['MLB4']
+    assert 'another promotion (PRICE_DISCOUNT at 85)' in errors['MLB5']
+    assert len(posts(seller)) == 1
+
+
+@pytest.mark.parametrize('arguments, code', [
+    ({'item_ids': ['MLB1'], 'promotion_id': 'P-MLB1', 'discount_percent': 0}, 'DISCOUNT_INVALID'),
+    ({'item_ids': ['MLB1'], 'promotion_id': 'P-MLB1', 'discount_percent': 81}, 'DISCOUNT_INVALID'),
+    ({'item_ids': ['MLB1'], 'promotion_id': ' ', 'discount_percent': 5}, 'PROMOTION_MISSING'),
+])
+async def test_join_promotion_refusals(seller, arguments, code):
+    result = await call('join_promotion', arguments)
+    assert result.is_error and result.structured_content['code'] == code, result.content
+    assert posts(seller) == []
