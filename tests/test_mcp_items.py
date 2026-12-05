@@ -487,6 +487,20 @@ async def test_join_promotion_previews_then_applies(seller, monkeypatch):
     assert again['counts']['already'] == 3 and len(posts(seller)) == 2
 
 
+async def test_join_promotion_rounds_down_to_the_promotion_top_price(seller):
+    # 63.70 at 5% is 60.515: rounding half up gives 60.52, a cent above the 60.51 the promotion allows
+    seller.items['MLB1'].update(price=63.7, promotions=[candidate(max_discounted_price=60.51)])
+    seller.items['MLB2'].update(price=60, promotions=[candidate(max_discounted_price=57)])
+    # an exact cut (63.80 at 5% is 60.61) can also sit a cent above the top price (60.60)
+    seller.items['MLB3'].update(price=63.8, promotions=[candidate(max_discounted_price=60.6)])
+    seller.items['MLB4'].update(price=64.8, promotions=[candidate(max_discounted_price=58.32)])
+    body = (await call('join_promotion', {'item_ids': ['MLB1', 'MLB2', 'MLB3', 'MLB4'], 'promotion_id': 'P-MLB1',
+                                          'discount_percent': 5})).structured_content
+    assert [(c['id'], c['deal_price']) for c in body['would_change']] == [
+        ('MLB1', 60.51), ('MLB2', 57.0), ('MLB3', 60.6)]
+    assert [f['id'] for f in body['failed']] == ['MLB4']  # more than a cent off is still refused
+
+
 async def test_join_promotion_read_back_pending_and_refusals_per_item(seller, monkeypatch):
     monkeypatch.setattr('app.items.READ_BACK_WAIT', 0)
     seller.slow_promotions.add('MLB1')
