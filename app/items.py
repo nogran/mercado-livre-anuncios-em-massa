@@ -22,6 +22,7 @@ few threads with a reused connection.
 import threading
 import time
 from datetime import date, datetime, timezone
+from decimal import ROUND_FLOOR, Decimal
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, Iterable, List, Optional
 from urllib.parse import quote
@@ -591,8 +592,13 @@ def join_promotion(ml: MercadoLibre, item_ids: List[str], promotion_id: str, dis
         base = item.get('original_price') or item.get('price')
         if not isinstance(base, (int, float)) or base <= 0:
             raise ItemError('The item has no price to discount from.')
-        deal = round(base * (1 - discount / 100), 2)
+        # rounded down to the cent: the promotion's top price is the cut itself rounded down, so
+        # rounding half up (63.70 at 5% -> 60.52) lands a cent above what it accepts (60.51)
+        deal = float((Decimal(str(base)) * (100 - Decimal(str(discount))) / 100)
+                     .quantize(Decimal('0.01'), rounding=ROUND_FLOOR))
         low, high = promo.get('min_discounted_price'), promo.get('max_discounted_price')
+        if isinstance(high, (int, float)) and 0 < high < deal <= high + 0.01:
+            deal = high  # the top price is a cent under an exact cut (63.80 at 5% is 60.61, top 60.60)
         if isinstance(low, (int, float)) and low > 0 and deal < low or \
                 isinstance(high, (int, float)) and high > 0 and deal > high:
             raise ItemError(f'{deal} is outside the price this promotion allows ({low} to {high}).')
