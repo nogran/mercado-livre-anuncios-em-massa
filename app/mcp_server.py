@@ -477,18 +477,20 @@ class Changes(TypedDict):
 
 
 @server.tool(
-    title='Turn on free shipping',
+    title='Turn free shipping on or off',
     annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True,
                                 open_world_hint=True),
 )
-def set_free_shipping(item_ids: List[str], apply: bool = False) -> Changes:
-    """Turn on free shipping on the items that do not have it (Mercado Libre publishes the workbook without it).
+def set_free_shipping(item_ids: List[str], apply: bool = False, enabled: bool = True) -> Changes:
+    """Turn the seller-paid free shipping on (Mercado Libre publishes the workbook without it) or off.
+
+    ``enabled: false`` turns it off. In Brazil it is optional below R$ 79 and may cost the seller more there.
 
     Without ``apply`` nothing changes: the answer lists ``would_change`` and ``already``. Show it to
     the seller and repeat with ``apply: true`` only after they agree; each change is read back to
     confirm. Never touches price, stock or title. Uses the token in ML_ACCESS_TOKEN.
     """
-    return _answer(lambda: listings.free_shipping(_seller(), listings.clean_ids(item_ids), apply))
+    return _answer(lambda: listings.free_shipping(_seller(), listings.clean_ids(item_ids), apply, enabled))
 
 
 @server.tool(

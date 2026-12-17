@@ -210,7 +210,7 @@ Os arquivos são passados por **caminho**, sempre dentro da **pasta de trabalho*
 | `upload_photo` | Sobe uma foto local e devolve a URL HTTPS para a `K`. |
 | `build_listings` | Sobe as fotos de `photos` (cada uma uma vez) e grava o `.xlsx`. É o mesmo resultado de `/v1/listings/build`. |
 | `find_listings` | Depois de o ML criar os anúncios: acha na conta os itens cujo título de família é um dos títulos da planilha (sem diferenciar maiúsculas). Com o mesmo `rows_path`, diz se a quantidade de itens bate com a de linhas. Só leitura. |
-| `set_free_shipping` | Liga o frete grátis de quem está sem (o ML cria os anúncios da planilha sem ele). |
+| `set_free_shipping` | Liga o frete grátis pago pelo vendedor em quem está sem (o ML cria os anúncios da planilha sem ele). Com `enabled: false`, desliga; abaixo de R$ 79 ele é opcional. |
 | `fill_attributes` | Preenche a ficha técnica (`{"COMPOSITION": "Algodão", ...}`) só nos campos vazios; valor já preenchido nunca é trocado. |
 | `video_upload_links` | Um link de envio de vídeo por família de anúncio. Só leitura. |
 | `reorder_pictures` | Muda a ordem das fotos de anúncios publicados (`item_ids`, ou `titles`/`rows_path` como em `find_listings`). Regras: `last` manda `picture_id` para o fim (a tabela de medidas, por exemplo); `cover` torna capa a foto `position` (1 = capa atual) ou `picture_id`; `order` recebe todos os IDs do anúncio na nova ordem e recusa o anúncio cujas fotos não batem com a lista. `append` acrescenta no fim uma foto já publicada na conta, antes da regra. |

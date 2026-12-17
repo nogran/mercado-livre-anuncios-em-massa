@@ -5,7 +5,7 @@ workbook asks for it) and leaves optional attributes empty. These helpers find
 the items a workbook created, by family title, and fix what the seller asks:
 
 - ``find_items``: the seller's items whose family title is one of the titles.
-- ``free_shipping``: turn on free shipping, skipping items already on.
+- ``free_shipping``: turn the seller-paid free shipping on or off, skipping items already right.
 - ``fill_attributes``: write attributes only where the item has no value.
 - ``reorder_pictures``: change the picture order (e.g. size chart last), read back to confirm.
 - ``manufacturing_time``: set the manufacturing time in days (0 removes it), read back to confirm.
@@ -181,16 +181,17 @@ def find_items(ml: MercadoLibre, titles: List[str], terms: Optional[List[str]] =
     }
 
 
-def free_shipping(ml: MercadoLibre, item_ids: List[str], apply: bool) -> Dict[str, Any]:
-    """Turn on free shipping where it is off; with ``apply`` the change is read back to confirm."""
+def free_shipping(ml: MercadoLibre, item_ids: List[str], apply: bool, enabled: bool = True) -> Dict[str, Any]:
+    """Turn the seller-paid free shipping on (or off); with ``apply`` the change is read back to confirm."""
     def one(item_id: str) -> Dict[str, Any]:
-        if ml.item(item_id, 'id,shipping').get('shipping', {}).get('free_shipping'):
+        if bool(ml.item(item_id, 'id,shipping').get('shipping', {}).get('free_shipping')) == enabled:
             return {'id': item_id, 'state': 'already'}
         if not apply:
             return {'id': item_id, 'state': 'would_change'}
-        ml.call('PUT', f'/items/{quote(item_id)}', {'shipping': {'free_shipping': True}})
-        if not ml.item(item_id, 'id,shipping').get('shipping', {}).get('free_shipping'):
-            raise ItemError('Mercado Libre accepted the change but the item still has no free shipping.')
+        ml.call('PUT', f'/items/{quote(item_id)}', {'shipping': {'free_shipping': enabled}})
+        if bool(ml.item(item_id, 'id,shipping').get('shipping', {}).get('free_shipping')) != enabled:
+            raise ItemError('Mercado Libre accepted the change but free shipping is still '
+                            f"{'off' if enabled else 'on'}.")
         return {'id': item_id, 'state': 'changed'}
     return _finish(ml.each(lambda i: _state(one, i), item_ids), apply)
 
