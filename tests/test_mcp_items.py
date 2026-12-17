@@ -182,6 +182,16 @@ async def test_free_shipping_previews_then_applies(seller):
     assert again.structured_content['already'] == ['MLB1', 'MLB2', 'MLB3']
 
 
+async def test_free_shipping_can_be_turned_off(seller):
+    result = await call('set_free_shipping', {'item_ids': ['MLB1', 'MLB2'], 'enabled': False})
+    assert result.structured_content['would_change'] == ['MLB2'] and puts(seller) == []
+
+    result = await call('set_free_shipping', {'item_ids': ['MLB1', 'MLB2'], 'enabled': False, 'apply': True})
+    assert result.structured_content['changed'] == ['MLB2'] and result.structured_content['already'] == ['MLB1']
+    assert puts(seller)[0][2] == {'shipping': {'free_shipping': False}}
+    assert seller.items['MLB2']['shipping']['free_shipping'] is False
+
+
 async def test_attributes_fill_only_empty_values(seller):
     wanted = {'COMPOSITION': 'Algodão', 'SLEEVE_TYPE': 'Curta'}
     result = await call('fill_attributes', {'item_ids': ['MLB1', 'MLB3'], 'attributes': wanted})
